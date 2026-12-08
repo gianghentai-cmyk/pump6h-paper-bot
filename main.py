@@ -9,20 +9,26 @@ batch with one reply echoing its seq and carrying its orders.
 Strategy, in one paragraph: on pump.fun most launches die within slots, and
 buying the launch tape mostly buys the top of a 30-second pump. What separates
 the coins that pay is absorption: a coin whose curve has taken in tens of SOL of
-real buying has already survived the dump that kills most launches, and a large
-share of those go on to complete the curve (a ~14.7x price from launch). So this
-bot ignores launches and buys a coin the first time its real SOL reserve crosses
-an absorption threshold, provided the creator has not sold (creator-sold coins
-almost never complete). Size then follows survival: each time the reserve crosses
-a higher milestone the bot adds another tranche, but only while the price holds
-above its entry price, so the biggest positions sit on the coins closest to
-completion, where the 1%-of-reserve order cap also allows the largest orders.
-Exits protect the downside without amputating the tail: a stop against cost, a
-wide trailing stop from the best price seen, a quick cut for positions that show
-no follow-through, an immediate exit if the creator sells, and above a high
-reserve the position is simply ridden into the harness's completion close. A
-slow probe cycle keeps the 20-counted-round-trips guardrail satisfied if
-absorption entries ever run thin.
+real buying has already survived the dump that kills most launches, and those
+are the coins that can still complete the curve (a ~14.7x price from launch).
+So this bot ignores launches and buys a coin the first time its real SOL
+reserve crosses an absorption threshold, within a few hundred slots of its
+create (late crossings are stale revivals that almost never complete). A
+creator sell before the crossing does not disqualify a coin: among coins that
+cross late enough to be tradeable at all, creator-sold ones complete as often
+as the rest. Size then follows survival aggressively: every time the reserve
+climbs another step above the last add's level, with price holding near its
+peak and above entry, the bot buys the full 1%-of-reserve order cap again, so
+the largest positions sit on the coins closest to completion, where the cap
+also allows the largest orders. Exits protect the downside without amputating
+the tail: a deep stop against blended cost, a trailing stop from the best
+price seen, a cut for positions that show no follow-through in either value
+or price, a partial take-profit at 3x that banks half and lets the rest ride,
+and above a high reserve the position is simply ridden into the harness's
+completion close. A coin exited mid-run may be re-entered once if it is still
+absorbed, which recovers runners shaken out by a dip. A slow probe cycle
+keeps the 20-counted-round-trips guardrail satisfied if absorption entries
+ever run thin.
 
 Deterministic: no clock, no randomness; iteration is over insertion-ordered
 state fed by the batch stream, and ties break on the mint string.
@@ -37,9 +43,9 @@ BPS = 10_000
 PARAMS = {
     # absorption entry: first batch where real SOL reserve >= absorb_rq_sol
     "absorb_rq_sol": 25.0,
-    "absorb_max_age": 3000,     # slots since create; later crossings are stale revivals
-    "skip_dev_sold": True,
-    "stake0_sol": 0.3,          # first buy target (still capped at 1% of reserve)
+    "absorb_max_age": 600,      # slots since create; later crossings are stale revivals
+    "skip_dev_sold": False,
+    "stake0_sol": 1.0,          # first buy target (still capped at 1% of reserve)
     "min_buy_sol": 0.0105,      # smallest buy worth sending (>= counted-trip floor)
     "buy_slip_bps": 10000,
     "sell_slip_bps": 10000,
@@ -48,25 +54,41 @@ PARAMS = {
     "milestones_sol": (30.0, 40.0, 50.0, 60.0, 70.0, 80.0),
     "add_sol": 0.45,
     "add_delay": 2,             # slots between adds
-    "add_min_vs_entry": 1.05,   # add only if price >= entry price * this
-    "stake_max_sol": 2.2,       # per-position cost cap (scaled by equity/10 SOL)
-    "deploy_frac": 0.85,        # max share of equity in open positions (cost basis)
+    "add_min_vs_entry": 1.1,    # add only if price >= entry price * this
+    "stake_max_sol": 5.0,       # per-position cost cap (scaled by equity/10 SOL)
+    "deploy_frac": 0.95,        # max share of equity in open positions (cost basis)
+    # continuous adds (v2): stack the full 1%-of-reserve cap every add_delay
+    # slots while the reserve keeps climbing and price holds near its peak
+    "add_mode": "continuous",
+    "add_rq_step_sol": 2.0,     # reserve must exceed last add's reserve by this
+    "add_peak_frac": 0.92,      # add only if price >= peak price * this
+    "add_full_cap": True,       # buy the whole 1% cap (else add_sol)
+    "max_adds": 8,              # hard cap on adds per position
+    "reenter_min_rq_sol": 30.0,  # re-entry only on coins already this absorbed
     # exits
-    "stop_loss": 0.12,          # exit if close value <= cost * (1-stop_loss)
+    "stop_loss": 0.25,          # exit if close value <= cost * (1-stop_loss)
     "trail_arm": 0.05,          # price trailing stop arms at entry*(1+trail_arm)
-    "trail": 0.4,               # exit if price <= peak price * (1-trail)
-    "tp1_mult": 0.0,            # partial take-profit multiple (0 = off)
-    "tp1_frac": 0.4,
+    "trail": 0.3,               # exit if price <= peak price * (1-trail)
+    "tp1_mult": 3.0,            # partial take-profit multiple (0 = off)
+    "tp1_frac": 0.5,
     "sl_after_tp1": -0.05,
     "tp_mult": 0.0,             # hard take-profit multiple (0 = never)
     "fade_window": 60,          # slots
     "fade_net_sol": 999.0,      # exit if net flow over fade window < -fade_net_sol
-    "max_hold": 80,             # slots: exit if held longer and value < cost*hold_win_mult
-    "hold_win_mult": 1.1,
-    "ride_rq_sol": 70.0,        # at/above this real reserve, skip trail/time/fade exits
-    "dev_sell_exit": True,
-    "reenter": False,           # allow a second entry after an exit if still absorbed
-    "reenter_cooldown": 300,
+    "max_hold": 80,             # slots: exit if held longer with no value or price progress
+    "hold_win_mult": 1.1,       # value must be below cost*this ...
+    "hold_price_mult": 1.3,     # ... and price below entry*this, to cut a staller
+    "ride_rq_sol": 65.0,        # at/above this real reserve, skip trail/time/fade exits
+    "dev_sell_exit": False,
+    "dev_sell_exit_min_sol": 0.5,  # creator sells smaller than this do not force an exit
+    "reenter": True,            # allow a second entry after an exit if still absorbed
+    "reenter_cooldown": 100,
+    # equity drawdown guard (the run's guardrail caps drawdown at 50%):
+    # past dd_hard everything is exited, entries pause for dd_cooldown
+    # slots, and stakes resume at dd_post_scale of normal size
+    "dd_hard": 0.46,
+    "dd_cooldown": 150,
+    "dd_post_scale": 0.8,
     # guardrail probes (only on coins too old to become absorption entries,
     # so a probe can never sit on a coin that is about to cross)
     "probe_sol": 0.012,
@@ -101,6 +123,7 @@ class Coin:
         "mint", "create_slot", "creator", "create_price", "vq", "vt", "rq", "rt",
         "state_slot", "complete", "tape", "dev_sold", "buyers", "last_trade_slot",
         "fee_bps", "creator_bps", "entries", "cooldown_until", "off_q", "off_t",
+        "dev_sell_big_slot",
     )
 
     def __init__(self, ev):
@@ -124,6 +147,7 @@ class Coin:
         self.cooldown_until = -1
         self.off_q = 0
         self.off_t = 0
+        self.dev_sell_big_slot = -1
 
     def price(self):
         return self.vq / self.vt if self.vt else 0.0
@@ -149,7 +173,7 @@ class Coin:
 class Position:
     __slots__ = ("mint", "tokens", "cost", "first_fill_slot", "peak_value",
                  "last_add_slot", "milestones_hit", "took_tp1", "probe",
-                 "entry_price", "peak_price")
+                 "entry_price", "peak_price", "last_add_rq")
 
     def __init__(self, mint, slot, probe=False):
         self.mint = mint
@@ -163,6 +187,7 @@ class Position:
         self.probe = probe
         self.entry_price = 0.0
         self.peak_price = 0.0
+        self.last_add_rq = 0.0
 
 
 class Bot:
@@ -186,6 +211,9 @@ class Bot:
         self.trip_bought = {}
         self.probe_mint = None
         self.slot = 0
+        self.peak_equity = 0
+        self.dd_tripped = False
+        self.dd_cooldown_until = -1
 
     # ------------------------------------------------------------ protocol
     def hello(self, msg):
@@ -233,6 +261,8 @@ class Bot:
         if e["user"] == c.creator:
             if not is_buy:
                 c.dev_sold = True
+                if q >= float(self.p["dev_sell_exit_min_sol"]) * SOL:
+                    c.dev_sell_big_slot = e["slot"]
         elif is_buy:
             c.buyers.add(e["user"])
 
@@ -266,6 +296,7 @@ class Bot:
                     vq, vt, rq, rt = c.reserves()
                     pos.entry_price = vq / vt if vt else 0.0
                     pos.peak_price = pos.entry_price
+                    pos.last_add_rq = rq / SOL
             else:
                 curve_q = quote + fee
                 if c is not None:
@@ -400,8 +431,19 @@ class Bot:
         orders = []
         budget = self.caps["max_orders_per_batch"]
         equity = self._equity()
+        if equity > self.peak_equity:
+            self.peak_equity = equity
+        drawdown = 1.0 - equity / self.peak_equity if self.peak_equity > 0 else 0.0
+        dd_exit_all = drawdown >= float(self.p["dd_hard"]) and not self.dd_tripped
+        if dd_exit_all:
+            self.dd_tripped = True
+            self.dd_cooldown_until = slot + int(self.p["dd_cooldown"])
+            self.peak_equity = equity
+        dd_cooling = slot < self.dd_cooldown_until
         scale = equity / self.start_cash if self.start_cash else 1.0
         scale = min(2.0, max(0.25, scale))
+        if self.dd_tripped:
+            scale *= float(self.p["dd_post_scale"])
 
         # ---- exits
         for mint in sorted(self.positions.keys()):
@@ -413,7 +455,10 @@ class Bot:
                 continue
             if self._pending_side(mint, "sell"):
                 continue
-            decision = self._exit_decision(c, pos, slot)
+            if dd_exit_all and not pos.probe:
+                decision = ("full", 1.0)
+            else:
+                decision = self._exit_decision(c, pos, slot)
             if decision is None:
                 continue
             kind, frac = decision
@@ -429,33 +474,47 @@ class Bot:
                 pos.took_tp1 = True
                 pos.peak_value = 0
 
-        # ---- milestone adds
+        # ---- adds: stack size onto coins whose reserve keeps climbing
         milestones = [float(x) for x in self.p["milestones_sol"]]
-        for mint in sorted(self.positions.keys()):
+        continuous = self.p["add_mode"] == "continuous"
+        for mint in sorted(self.positions.keys()) if not dd_cooling else []:
             if len(orders) >= budget:
                 break
             pos = self.positions[mint]
             c = self.coins.get(mint)
             if c is None or c.complete or pos.probe:
                 continue
-            if pos.milestones_hit >= len(milestones):
+            if not continuous and pos.milestones_hit >= len(milestones):
+                continue
+            if pos.milestones_hit >= int(self.p["max_adds"]):
                 continue
             if slot - pos.last_add_slot < int(self.p["add_delay"]):
                 continue
             if self._pending_side(mint, "buy") or self._pending_side(mint, "sell"):
                 continue
-            if c.dev_sold:
+            if c.dev_sell_big_slot > pos.first_fill_slot:
                 continue
             vq, vt, rq, rt = c.reserves()
-            if rq / SOL < milestones[pos.milestones_hit]:
-                continue
             price = vq / vt if vt else 0.0
+            if price > pos.peak_price:
+                pos.peak_price = price
+            if continuous:
+                # add only on continuation: reserve above the last add's level
+                # by a step, price holding near its peak (not rolling over)
+                if rq / SOL < pos.last_add_rq + float(self.p["add_rq_step_sol"]):
+                    continue
+                if pos.peak_price > 0 and price < pos.peak_price * float(self.p["add_peak_frac"]):
+                    continue
+            else:
+                if rq / SOL < milestones[pos.milestones_hit]:
+                    continue
             if pos.entry_price > 0 and price < pos.entry_price * float(self.p["add_min_vs_entry"]):
                 continue
             stake_max = int(self.p["stake_max_sol"] * SOL * scale)
             if pos.cost >= stake_max:
                 continue
-            amount = min(self._max_buy(c), int(self.p["add_sol"] * SOL * scale), stake_max - pos.cost)
+            tranche = self._max_buy(c) if self.p["add_full_cap"] else int(self.p["add_sol"] * SOL * scale)
+            amount = min(self._max_buy(c), tranche, stake_max - pos.cost)
             if amount < int(self.p["min_buy_sol"] * SOL):
                 continue
             if not self._affordable(amount, equity):
@@ -463,11 +522,12 @@ class Bot:
             orders.append(self._buy_order(mint, amount))
             pos.milestones_hit += 1
             pos.last_add_slot = slot
+            pos.last_add_rq = rq / SOL
 
         # ---- absorption entries
         self._prune_watch(slot)
         candidates = []
-        for mint in self.watch:
+        for mint in self.watch if not dd_cooling else []:
             c = self.coins[mint]
             if mint in self.positions or c.complete:
                 continue
@@ -532,6 +592,8 @@ class Bot:
         vq, vt, rq, rt = c.reserves()
         if rq / SOL < float(p["absorb_rq_sol"]):
             return False
+        if c.entries >= 1 and rq / SOL < float(p["reenter_min_rq_sol"]):
+            return False
         if self._max_buy(c) < int(p["min_buy_sol"] * SOL):
             return False
         return True
@@ -547,7 +609,7 @@ class Bot:
         cost = pos.cost
         if cost <= 0:
             return None
-        if p["dev_sell_exit"] and c.dev_sold:
+        if p["dev_sell_exit"] and c.dev_sell_big_slot > pos.first_fill_slot:
             return ("full", 1.0)
         sl = float(p["sl_after_tp1"]) if pos.took_tp1 else float(p["stop_loss"])
         if value <= cost * (1.0 - sl):
@@ -570,7 +632,9 @@ class Bot:
             if self._net_flow(c, slot, int(p["fade_window"])) < -float(p["fade_net_sol"]) * SOL:
                 return ("full", 1.0)
             if slot - pos.first_fill_slot > int(p["max_hold"]) and \
-                    value < cost * float(p["hold_win_mult"]):
+                    value < cost * float(p["hold_win_mult"]) and \
+                    pos.entry_price > 0 and \
+                    price < pos.entry_price * float(p["hold_price_mult"]):
                 return ("full", 1.0)
         return None
 
